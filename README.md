@@ -25,6 +25,7 @@ The firmware architecture is directly portable to the **Infineon PSOC™ Edge E8
 
 - `hackathon.vlx` — Ready-to-run Velxio project file containing the pre-wired circuit (XIAO ESP32-S3 Sense, `2× HC-SR04`, Red/Green status LEDs with 220 Ω resistors, `CAL` and `Lost&Found` pushbuttons) and embedded `sketch.ino` firmware.
 - `Hackathon3.0.html` — Standalone live web dashboard (no backend required; uses Server-Sent Events and HTTP POST via `ntfy.sh`).
+- sketch.ino — Standalone firmware source code (also embedded inside hackathon.vlx)
 
 ## Pre-Wired Circuit Reference (Included in `.vlx`)
 
