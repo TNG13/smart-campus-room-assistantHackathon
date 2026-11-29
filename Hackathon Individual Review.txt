@@ -1,0 +1,34 @@
+Individual Reflection — Smart Campus Room Assistant
+
+
+Name: Nikita Tokarev
+
+
+Personal Contribution
+
+As the team lead, I organized the whole project and kept everything on track. I was also the main person responsible for writing the code and putting the working prototype together.
+
+
+Technical Decisions
+
+We came up with the core concept together as a team, and my job was mostly handling the technical side and actually building the features. Two ideas I specifically proposed were:
+- Doorway sensors instead of a camera for counting people: Instead of using a camera to track who is inside, I suggested putting sensors at the door. It is simpler and much better for privacy, since the camera stays off whenever anyone is in the room.
+- A "Lost & Found" box button: I suggested adding a button on the Lost & Found box that people press when they drop someone's forgotten item inside. That gives a simple way to notify the owner and reset the room status to free.
+
+
+Challenges
+The biggest headache was trying to work with the Infineon PSOC™ Edge E84 board. The documentation was huge and hard to dig through, and we never really got a proper connection to the board. Once we switched to the ESP32 in the simulator, everything got way easier.
+
+Another tough part was trying to come up with a creative solution for a pretty obvious everyday problem. Honestly, I feel like our final project turned out a bit basic, even though it works reliably.
+
+
+Lessons Learned
+I got to try out a lot of interesting tools during this hackathon and learned a bunch of useful things about Infineon and the ESP32—including practical limits like how often an ESP32 can talk to `ntfy.sh` before hitting rate limits.
+
+Next time, I would keep a very similar workflow, though it would also be great to have someone on the team focused purely on creative ideation and product design. Coming up with out-of-the-box ideas is the hardest part for me personally, since I'm much stronger on the implementation side. If my university or a future employer runs another hackathon, I'd definitely be up for joining again.
+
+
+AI Usage
+Since I had never used an ESP32 before and only had a rough idea of its limits, I relied on Google Gemini to do most of the coding. I learned that working well with AI is mostly about keeping it on track—you need to give clear prompts and keep the chat clean so it only does what you actually asked for.
+
+Checking the AI's code was really straightforward because we had the simulator. Every time it suggested a change, I immediately ran stress tests on our test setup to make sure it actually worked. For this project, AI was a great helper and sped up my learning a lot.

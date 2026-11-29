@@ -1,0 +1,773 @@
+{
+  "format": "velxio-project",
+  "version": 1,
+  "exportedAt": "2026-11-29T02:04:16.841Z",
+  "name": "hackathon-1",
+  "boards": [
+    {
+      "id": "xiao-esp32s3-sense",
+      "boardKind": "xiao-esp32s3-sense",
+      "x": 220,
+      "y": 140,
+      "activeFileGroupId": "group-xiao-esp32s3-sense",
+      "languageMode": "arduino",
+      "serialBaudRate": 0
+    }
+  ],
+  "fileGroups": {
+    "group-xiao-esp32s3-sense": [
+      {
+        "name": "sketch.ino",
+        "content": "#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\n#include <math.h>\n#include \"esp_camera.h\"\n#include \"img_converters.h\"\n\n// ================= SETTINGS =================\n#define ENABLE_WIFI_SYNC      1\n\nconst char* WIFI_SSID    = \"Wokwi-GUEST\";\nconst char* WIFI_PASS    = \"\";\nconst char* STATUS_TOPIC = \"smart_room_101_demo\";\nconst char* CMD_TOPIC    = \"smart_room_101_demo_cmd\";\nconst char* STATUS_URL   = \"http://ntfy.sh/smart_room_101_demo\";\n\n// Hackathon demo scale: 1 real sec = 1 simulated min (1 slot = 15 s = 15 min)\n// Production values: set to 900, 900, 900\nconst uint32_t SLOT_DURATION_SEC      = 15;   // Booking slot duration: 15 s (15 min in production)\nconst uint16_t NO_SHOW_TIMEOUT_SEC    = 15;   // No-show auto-cancel timeout: 15 s\nconst uint16_t AWAY_GRACE_TIMEOUT_SEC = 20;   // Away grace hold timeout after exit: 20 s\nbool timeSynced = false;\n\nconst uint8_t  MAX_BOOKINGS           = 6;\nconst float    DOOR_THRESHOLD_CM      = 80.0f;\nconst uint32_t CROSSING_TIMEOUT_MS    = 6000;\n\n// Camera vision algorithm parameters (32x24 grid = 768 cells of 10x10 px)\nconst int   GRID_W            = 32;\nconst int   GRID_H            = 24;\nconst int   GRID_SIZE         = GRID_W * GRID_H;\nconst float COLOR_DIFF_THRESH = 18.0f;\nconst float EDGE_DIFF_THRESH  = 9.0f;\nconst int   MIN_BLOB_CELLS    = 5;\n\n// ================= XIAO ESP32-S3 PINS =================\nconst int PIN_LED_RED      = 1;   // D0 (Red LED)\nconst int PIN_LED_GREEN    = 2;   // D1 (Green LED)\nconst int PIN_OUTER_TRIG   = 3;   // D2 (HC-SR04 #1 Outer TRIG)\nconst int PIN_OUTER_ECHO   = 4;   // D3 (HC-SR04 #1 Outer ECHO)\nconst int PIN_INNER_TRIG   = 5;   // D4 (HC-SR04 #2 Inner TRIG)\nconst int PIN_INNER_ECHO   = 6;   // D5 (HC-SR04 #2 Inner ECHO)\nconst int PIN_BTN_CAL      = 8;   // D9 (Empty desk calibration button -> GND)\nconst int PIN_BTN_BOX      = 9;   // D10 (Lost & Found box trigger button -> GND)\nconst int PIN_BOARD_LED    = 21;  // Onboard status LED (Active LOW)\n\n// ================= XIAO ESP32-S3 SENSE CAMERA PINS =================\n#define PWDN_GPIO_NUM     -1\n#define RESET_GPIO_NUM    -1\n#define XCLK_GPIO_NUM     10\n#define SIOD_GPIO_NUM     40\n#define SIOC_GPIO_NUM     39\n#define Y9_GPIO_NUM       48\n#define Y8_GPIO_NUM       11\n#define Y7_GPIO_NUM       12\n#define Y6_GPIO_NUM       14\n#define Y5_GPIO_NUM       16\n#define Y4_GPIO_NUM       18\n#define Y3_GPIO_NUM       17\n#define Y2_GPIO_NUM       15\n#define VSYNC_GPIO_NUM    38\n#define HREF_GPIO_NUM     47\n#define PCLK_GPIO_NUM     13\n\n// ================= STRUCTS & STATES =================\nenum RoomState {\n  ROOM_FREE = 0,\n  ROOM_RESERVED,\n  ROOM_OCCUPIED,\n  ROOM_AWAY,\n  ROOM_LOST_ITEM\n};\n\nenum DoorState {\n  DOOR_IDLE = 0,\n  DOOR_OUTER_FIRST,\n  DOOR_INNER_FIRST,\n  DOOR_WAIT_CLEAR\n};\n\nenum SimWalkMode {\n  SIM_NONE = 0,\n  SIM_WALK_IN,\n  SIM_WALK_OUT\n};\n\nstruct CellFeat {\n  float r, g, b;\n  float edge;\n};\n\nstruct Booking {\n  String   user;\n  uint32_t startSlot;\n  uint32_t endSlot;\n  bool     active;\n  bool     checkedIn;\n};\n\nRoomState   roomState          = ROOM_FREE;\nDoorState   doorState          = DOOR_IDLE;\nSimWalkMode simWalk            = SIM_NONE;\nuint8_t     peopleCount        = 0;\nuint32_t    roomSec            = 0;     // Seconds of the day synced with local clock (0..86399)\nuint16_t    noShowTimer        = 0;\nuint16_t    awayTimer          = 0;\nbool        itemAlertActive    = false;\nuint32_t    bookingId          = 1;\n\n// Camera buffers\nbool     cameraReady           = false;\nbool     hasBaseline           = false;\nint      lastDiffCells         = 0;\nCellFeat baselineGrid[GRID_SIZE];\nCellFeat curGrid[GRID_SIZE];\nuint8_t  changedMask[GRID_SIZE];\nuint8_t  visitedMask[GRID_SIZE];\nint16_t  bfsQueue[GRID_SIZE];\n\n// Time-slot schedule (always sorted by startSlot)\nBooking  bookings[MAX_BOOKINGS];\nuint8_t  bookingCount          = 0;\nString   currentOwner          = \"None\";\nString   forgottenItemOwner    = \"None\";\nString   lastEvent             = \"System ready. Room is FREE.\";\n\n// Persistent incoming command stream from web dashboard\nWiFiClient    cmdClient;\nString        streamLineBuf      = \"\";\nString        seenCmdIds[8];\nuint8_t       seenCmdIdx         = 0;\nunsigned long lastStreamRetry    = 0;\nunsigned long lastStreamActivity = 0;\nunsigned long lastWifiRetry      = 0;\n\nunsigned long doorStateTime    = 0;\nunsigned long simStartMs       = 0;\nunsigned long last1sTick       = 0;\nunsigned long lastBlinkTick    = 0;\nunsigned long lastUsTick       = 0;\nbool          blinkPhase       = false;\nbool          prevOuterHit     = false;\nbool          prevInnerHit     = false;\n\n// Forward declarations\nvoid evaluateScheduleNow();\nvoid finalizeSessionAfterEmpty(const String& reasonPrefix);\n\n// ================= UTILITIES =================\nconst char* stateToStr(RoomState st) {\n  switch (st) {\n    case ROOM_FREE:      return \"FREE\";\n    case ROOM_RESERVED:  return \"RESERVED\";\n    case ROOM_OCCUPIED:  return \"OCCUPIED\";\n    case ROOM_AWAY:      return \"AWAY\";\n    case ROOM_LOST_ITEM: return \"LOST_ITEM\";\n    default:             return \"FREE\";\n  }\n}\n\nString formatSimTime(uint32_t secOffset) {\n  uint32_t s = secOffset % 86400UL;\n  char buf[12];\n  snprintf(buf, sizeof(buf), \"%02lu:%02lu:%02lu\",\n           (unsigned long)(s / 3600UL),\n           (unsigned long)((s % 3600UL) / 60UL),\n           (unsigned long)(s % 60UL));\n  return String(buf);\n}\n\nString formatSlotRange(uint32_t startSlot, uint32_t endSlot) {\n  return formatSimTime(startSlot * SLOT_DURATION_SEC) + \"-\" +\n         formatSimTime(endSlot * SLOT_DURATION_SEC);\n}\n\nString sanitizeText(String s) {\n  s.trim();\n  s.replace(\"\\\"\", \"\");\n  s.replace(\"\\\\\", \"\");\n  s.replace(\":\", \"\");\n  s.replace(\"\\r\", \"\");\n  s.replace(\"\\n\", \"\");\n  if (s.length() > 22) s = s.substring(0, 22);\n  return s;\n}\n\nString extractJsonStr(const String& line, const String& key) {\n  int idx = line.indexOf(key);\n  if (idx < 0) return \"\";\n  int start = idx + key.length();\n  int end = line.indexOf('\"', start);\n  if (end < 0) return \"\";\n  return line.substring(start, end);\n}\n\nbool wasCmdSeen(const String& id) {\n  if (id.length() == 0) return true;\n  for (int i = 0; i < 8; i++) {\n    if (seenCmdIds[i] == id) return true;\n  }\n  return false;\n}\n\nvoid markCmdSeen(const String& id) {\n  if (id.length() == 0) return;\n  seenCmdIds[seenCmdIdx] = id;\n  seenCmdIdx = (seenCmdIdx + 1) % 8;\n}\n\nvoid updateLeds() {\n  bool r = false, g = false;\n  switch (roomState) {\n    case ROOM_FREE:      g = true; break;\n    case ROOM_RESERVED:  r = true; g = true; break;\n    case ROOM_OCCUPIED:  r = true; break;\n    case ROOM_AWAY:      r = blinkPhase; break;\n    case ROOM_LOST_ITEM: g = true; r = blinkPhase; break;\n  }\n  digitalWrite(PIN_LED_RED,   r ? HIGH : LOW);\n  digitalWrite(PIN_LED_GREEN, g ? HIGH : LOW);\n  bool boardOn = (roomState == ROOM_OCCUPIED || roomState == ROOM_AWAY || roomState == ROOM_LOST_ITEM);\n  digitalWrite(PIN_BOARD_LED, boardOn ? LOW : HIGH);\n}\n\nint findActiveBookingIdx() {\n  for (uint8_t i = 0; i < bookingCount; i++) {\n    if (bookings[i].active) return (int)i;\n  }\n  return -1;\n}\n\nString buildStatusJson() {\n  String bJson = \"[\";\n  for (uint8_t i = 0; i < bookingCount; i++) {\n    if (i > 0) bJson += \",\";\n    bJson += \"{\\\"user\\\":\\\"\" + bookings[i].user + \"\\\",\";\n    bJson += \"\\\"start\\\":\" + String(bookings[i].startSlot) + \",\";\n    bJson += \"\\\"end\\\":\" + String(bookings[i].endSlot) + \",\";\n    bJson += \"\\\"range\\\":\\\"\" + formatSlotRange(bookings[i].startSlot, bookings[i].endSlot) + \"\\\",\";\n    bJson += \"\\\"active\\\":\" + String(bookings[i].active ? \"true\" : \"false\") + \"}\";\n  }\n  bJson += \"]\";\n\n  int actIdx = findActiveBookingIdx();\n  String curBooking = (actIdx >= 0)\n    ? (bookings[actIdx].user + \" (\" + formatSlotRange(bookings[actIdx].startSlot, bookings[actIdx].endSlot) + \")\")\n    : \"None\";\n\n  String json = \"{\";\n  json += \"\\\"room\\\":\\\"Room-101\\\",\";\n  json += \"\\\"state\\\":\\\"\" + String(stateToStr(roomState)) + \"\\\",\";\n  json += \"\\\"people\\\":\" + String(peopleCount) + \",\";\n  json += \"\\\"room_sec\\\":\" + String(roomSec) + \",\";\n  json += \"\\\"slot_sec\\\":\" + String(SLOT_DURATION_SEC) + \",\";\n  json += \"\\\"time_synced\\\":\" + String(timeSynced ? \"true\" : \"false\") + \",\";\n  json += \"\\\"clock\\\":\\\"\" + formatSimTime(roomSec) + \"\\\",\";\n  json += \"\\\"no_show_timer\\\":\" + String(noShowTimer) + \",\";\n  json += \"\\\"away_timer\\\":\" + String(awayTimer) + \",\";\n  json += \"\\\"active_booking\\\":\\\"\" + curBooking + \"\\\",\";\n  json += \"\\\"lost_item\\\":\" + String(itemAlertActive ? \"true\" : \"false\") + \",\";\n  json += \"\\\"cam_diff_cells\\\":\" + String(lastDiffCells) + \",\";\n  json += \"\\\"bookings\\\":\" + bJson + \",\";\n  json += \"\\\"event\\\":\\\"\" + lastEvent + \"\\\"\";\n  json += \"}\";\n  return json;\n}\n\nvoid publishOnline(const String& title) {\n  String payload = buildStatusJson();\n  Serial.println(\"[STATUS] \" + payload);\n\n#if ENABLE_WIFI_SYNC\n  if (WiFi.status() == WL_CONNECTED) {\n    HTTPClient http;\n    http.setTimeout(3000);\n    http.begin(STATUS_URL);\n    http.addHeader(\"Title\", title);\n    http.addHeader(\"Content-Type\", \"application/json\");\n    int code = http.POST(payload);\n    if (code == 429) {\n      Serial.println(\"[ONLINE] HTTP 429 (ntfy rate limit) - wait ~30s.\");\n    } else {\n      Serial.printf(\"[ONLINE] Status HTTP %d\\n\", code);\n    }\n    http.end();\n  }\n#endif\n}\n\nvoid uploadPhotoOnline(camera_fb_t* fb, const String& title, const String& msg) {\n#if ENABLE_WIFI_SYNC\n  if (WiFi.status() != WL_CONNECTED || !fb || fb->len == 0) return;\n\n  HTTPClient http;\n  http.setTimeout(5000);\n  http.begin(STATUS_URL);\n  http.addHeader(\"Title\", title);\n  http.addHeader(\"Message\", msg);\n  http.addHeader(\"Filename\", \"forgotten_item.jpg\");\n  int code = http.sendRequest(\"PUT\", fb->buf, fb->len);\n  Serial.printf(\"[ONLINE] Photo upload (%u bytes) HTTP %d\\n\", (unsigned)fb->len, code);\n  http.end();\n#endif\n}\n\n// ================= CAMERA (RGB + EDGE GRADIENT + BFS CLUSTER) =================\nbool initCamera() {\n  camera_config_t config = {};\n  config.ledc_channel = LEDC_CHANNEL_0;\n  config.ledc_timer   = LEDC_TIMER_0;\n  config.pin_d0       = Y2_GPIO_NUM;\n  config.pin_d1       = Y3_GPIO_NUM;\n  config.pin_d2       = Y4_GPIO_NUM;\n  config.pin_d3       = Y5_GPIO_NUM;\n  config.pin_d4       = Y6_GPIO_NUM;\n  config.pin_d5       = Y7_GPIO_NUM;\n  config.pin_d6       = Y8_GPIO_NUM;\n  config.pin_d7       = Y9_GPIO_NUM;\n  config.pin_xclk     = XCLK_GPIO_NUM;\n  config.pin_pclk     = PCLK_GPIO_NUM;\n  config.pin_vsync    = VSYNC_GPIO_NUM;\n  config.pin_href     = HREF_GPIO_NUM;\n  config.pin_sccb_sda = SIOD_GPIO_NUM;\n  config.pin_sccb_scl = SIOC_GPIO_NUM;\n  config.pin_pwdn     = PWDN_GPIO_NUM;\n  config.pin_reset    = RESET_GPIO_NUM;\n  config.xclk_freq_hz = 20000000;\n  config.pixel_format = PIXFORMAT_JPEG;\n  config.frame_size   = FRAMESIZE_QVGA;\n  config.jpeg_quality = 14;\n  config.fb_count     = 1;\n  config.grab_mode    = CAMERA_GRAB_LATEST;\n  config.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;\n\n  esp_err_t err = esp_camera_init(&config);\n  if (err != ESP_OK) {\n    Serial.printf(\"[CAM] Init failed (0x%x)\\n\", err);\n    return false;\n  }\n  Serial.println(\"[CAM] Camera initialized (QVGA JPEG).\");\n  return true;\n}\n\nbool computeFrameGrid(camera_fb_t* fb, CellFeat outGrid[GRID_SIZE]) {\n  int w = (fb->width > 0)  ? fb->width  : 320;\n  int h = (fb->height > 0) ? fb->height : 240;\n  size_t rgbSize = (size_t)w * (size_t)h * 3;\n\n  uint8_t* rgb = (uint8_t*)(psramFound() ? ps_malloc(rgbSize) : malloc(rgbSize));\n  if (!rgb) return false;\n\n  bool ok = fmt2rgb888(fb->buf, fb->len, fb->format, rgb);\n  if (!ok) {\n    free(rgb);\n    return false;\n  }\n\n  int cellW = w / GRID_W;\n  int cellH = h / GRID_H;\n  float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;\n\n  for (int gy = 0; gy < GRID_H; gy++) {\n    for (int gx = 0; gx < GRID_W; gx++) {\n      uint32_t accR = 0, accG = 0, accB = 0, accEdge = 0, cnt = 0;\n      int y0 = gy * cellH;\n      int x0 = gx * cellW;\n      int y1 = (gy == GRID_H - 1) ? (h - 1) : (y0 + cellH);\n      int x1 = (gx == GRID_W - 1) ? (w - 1) : (x0 + cellW);\n\n      for (int y = y0; y < y1; y++) {\n        for (int x = x0; x < x1; x++) {\n          size_t idx  = ((size_t)y * w + x) * 3;\n          size_t idxR = idx + 3;\n          size_t idxD = idx + (size_t)w * 3;\n\n          uint8_t r = rgb[idx];\n          uint8_t g = rgb[idx + 1];\n          uint8_t b = rgb[idx + 2];\n          accR += r;\n          accG += g;\n          accB += b;\n\n          int lum  = r + g + b;\n          int lumR = rgb[idxR] + rgb[idxR + 1] + rgb[idxR + 2];\n          int lumD = rgb[idxD] + rgb[idxD + 1] + rgb[idxD + 2];\n          accEdge += (abs(lum - lumR) + abs(lum - lumD)) / 3;\n          cnt++;\n        }\n      }\n\n      CellFeat& c = outGrid[gy * GRID_W + gx];\n      if (cnt > 0) {\n        c.r    = (float)accR / cnt;\n        c.g    = (float)accG / cnt;\n        c.b    = (float)accB / cnt;\n        c.edge = (float)accEdge / cnt;\n      } else {\n        c.r = c.g = c.b = c.edge = 0.0f;\n      }\n      sumR += c.r;\n      sumG += c.g;\n      sumB += c.b;\n    }\n  }\n  free(rgb);\n\n  float meanR = sumR / GRID_SIZE;\n  float meanG = sumG / GRID_SIZE;\n  float meanB = sumB / GRID_SIZE;\n  for (int i = 0; i < GRID_SIZE; i++) {\n    outGrid[i].r -= meanR;\n    outGrid[i].g -= meanG;\n    outGrid[i].b -= meanB;\n  }\n  return true;\n}\n\ncamera_fb_t* grabFreshFrame() {\n  if (!cameraReady) return NULL;\n  for (int i = 0; i < 2; i++) {\n    camera_fb_t* stale = esp_camera_fb_get();\n    if (stale) esp_camera_fb_return(stale);\n    delay(40);\n  }\n  return esp_camera_fb_get();\n}\n\nbool calibrateEmptyDesk() {\n  if (!cameraReady) return false;\n\n  memset(baselineGrid, 0, sizeof(baselineGrid));\n  int validFrames = 0;\n\n  for (int f = 0; f < 3; f++) {\n    camera_fb_t* fb = grabFreshFrame();\n    if (!fb) continue;\n    bool ok = computeFrameGrid(fb, curGrid);\n    esp_camera_fb_return(fb);\n    if (ok) {\n      for (int i = 0; i < GRID_SIZE; i++) {\n        baselineGrid[i].r    += curGrid[i].r;\n        baselineGrid[i].g    += curGrid[i].g;\n        baselineGrid[i].b    += curGrid[i].b;\n        baselineGrid[i].edge += curGrid[i].edge;\n      }\n      validFrames++;\n    }\n  }\n\n  if (validFrames == 0) {\n    Serial.println(\"[CAM] Calibration failed (no frames).\");\n    return false;\n  }\n\n  for (int i = 0; i < GRID_SIZE; i++) {\n    baselineGrid[i].r    /= validFrames;\n    baselineGrid[i].g    /= validFrames;\n    baselineGrid[i].b    /= validFrames;\n    baselineGrid[i].edge /= validFrames;\n  }\n\n  hasBaseline = true;\n  lastDiffCells = 0;\n  lastEvent = \"Camera calibrated on empty desk (3-frame avg).\";\n  Serial.printf(\"[CAM] Baseline saved (%d frames).\\n\", validFrames);\n  return true;\n}\n\nint findLargestBlob() {\n  memset(visitedMask, 0, sizeof(visitedMask));\n  int maxBlob = 0;\n  const int dx[4] = { 1, -1, 0, 0 };\n  const int dy[4] = { 0, 0, 1, -1 };\n\n  for (int i = 0; i < GRID_SIZE; i++) {\n    if (!changedMask[i] || visitedMask[i]) continue;\n\n    int head = 0, tail = 0;\n    bfsQueue[tail++] = i;\n    visitedMask[i] = 1;\n\n    while (head < tail) {\n      int cur = bfsQueue[head++];\n      int cx = cur % GRID_W;\n      int cy = cur / GRID_W;\n\n      for (int d = 0; d < 4; d++) {\n        int nx = cx + dx[d];\n        int ny = cy + dy[d];\n        if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H) continue;\n        int ni = ny * GRID_W + nx;\n        if (changedMask[ni] && !visitedMask[ni]) {\n          visitedMask[ni] = 1;\n          bfsQueue[tail++] = ni;\n        }\n      }\n    }\n    if (tail > maxBlob) maxBlob = tail;\n  }\n  return maxBlob;\n}\n\nbool checkDeskWithCamera(const String& ownerForPhoto) {\n  if (!cameraReady) return false;\n  if (!hasBaseline) {\n    calibrateEmptyDesk();\n    return false;\n  }\n\n  camera_fb_t* fb = grabFreshFrame();\n  if (!fb) return false;\n\n  bool itemFound = false;\n  if (computeFrameGrid(fb, curGrid)) {\n    int totalChanged = 0;\n    for (int i = 0; i < GRID_SIZE; i++) {\n      float dr = fabsf(curGrid[i].r - baselineGrid[i].r);\n      float dg = fabsf(curGrid[i].g - baselineGrid[i].g);\n      float db = fabsf(curGrid[i].b - baselineGrid[i].b);\n      float colorD = fmaxf(dr, fmaxf(dg, db));\n      float edgeD  = fabsf(curGrid[i].edge - baselineGrid[i].edge);\n\n      if (colorD > COLOR_DIFF_THRESH || edgeD > EDGE_DIFF_THRESH) {\n        changedMask[i] = 1;\n        totalChanged++;\n      } else {\n        changedMask[i] = 0;\n      }\n    }\n\n    int maxBlob = findLargestBlob();\n    lastDiffCells = maxBlob;\n    Serial.printf(\"[CAM] Desk scan: total=%d, maxBlob=%d (thresh=%d)\\n\",\n                  totalChanged, maxBlob, MIN_BLOB_CELLS);\n\n    if (maxBlob >= MIN_BLOB_CELLS) {\n      itemFound = true;\n      uploadPhotoOnline(fb,\n                        \"Forgotten Item Snapshot\",\n                        \"Camera detected item left by \" + ownerForPhoto +\n                        \" (cluster: \" + String(maxBlob) + \" cells)\");\n    }\n  }\n\n  esp_camera_fb_return(fb);\n  return itemFound;\n}\n\n// ================= TIME-SLOT SCHEDULING =================\nvoid removeBookingAt(int idx) {\n  if (idx < 0 || idx >= (int)bookingCount) return;\n  for (int i = idx; i < (int)bookingCount - 1; i++) {\n    bookings[i] = bookings[i + 1];\n  }\n  bookingCount--;\n}\n\nbool hasBookingOverlap(uint32_t startSlot, uint32_t endSlot) {\n  for (uint8_t i = 0; i < bookingCount; i++) {\n    if (startSlot < bookings[i].endSlot && bookings[i].startSlot < endSlot) {\n      return true;\n    }\n  }\n  return false;\n}\n\nuint32_t findNextFreeSlot(uint32_t minStart, uint32_t durationSlots) {\n  uint32_t s = minStart;\n  while (hasBookingOverlap(s, s + durationSlots)) {\n    s++;\n  }\n  return s;\n}\n\nvoid insertBookingSorted(const Booking& b) {\n  int pos = (int)bookingCount;\n  while (pos > 0 && bookings[pos - 1].startSlot > b.startSlot) {\n    bookings[pos] = bookings[pos - 1];\n    pos--;\n  }\n  bookings[pos] = b;\n  bookingCount++;\n}\n\nvoid cmdAddTimedBooking(String studentName, uint32_t startSlot, uint32_t endSlot) {\n  if (bookingCount >= MAX_BOOKINGS) {\n    lastEvent = \"Schedule is full (max \" + String(MAX_BOOKINGS) + \").\";\n    publishOnline(\"Schedule Full\");\n    return;\n  }\n\n  uint32_t curSlot = roomSec / SLOT_DURATION_SEC;\n  if (endSlot <= startSlot || endSlot * SLOT_DURATION_SEC <= roomSec) {\n    lastEvent = \"Invalid time slot (already passed).\";\n    publishOnline(\"Booking Rejected\");\n    return;\n  }\n\n  if (hasBookingOverlap(startSlot, endSlot)) {\n    lastEvent = \"Conflict: \" + formatSlotRange(startSlot, endSlot) + \" is already booked!\";\n    publishOnline(\"Booking Conflict\");\n    return;\n  }\n\n  studentName = sanitizeText(studentName);\n  if (studentName.length() == 0) {\n    studentName = \"Student #\" + String(bookingId++);\n  } else {\n    bookingId++;\n  }\n\n  Booking b;\n  b.user      = studentName;\n  b.startSlot = startSlot;\n  b.endSlot   = endSlot;\n  b.active    = false;\n  b.checkedIn = false;\n\n  insertBookingSorted(b);\n\n  lastEvent = \"Booked \" + b.user + \" for \" + formatSlotRange(b.startSlot, b.endSlot) + \".\";\n  Serial.println(\"[SCHED] \" + lastEvent);\n\n  // Activate immediately if the booked slot starts right now\n  if (b.startSlot * SLOT_DURATION_SEC <= roomSec) {\n    evaluateScheduleNow();\n  } else {\n    publishOnline(\"Booking Confirmed\");\n  }\n}\n\nvoid finalizeSessionAfterEmpty(const String& reasonPrefix) {\n  int actIdx = findActiveBookingIdx();\n  if (actIdx >= 0) {\n    removeBookingAt(actIdx);\n  }\n  String leavingOwner = currentOwner;\n  currentOwner = \"None\";\n  noShowTimer = 0;\n  awayTimer = 0;\n\n  Serial.println(\"[CAM] Room empty. Scanning desk for forgotten items...\");\n  bool found = checkDeskWithCamera(leavingOwner);\n\n  if (found) {\n    itemAlertActive = true;\n    forgottenItemOwner = leavingOwner;\n    roomState = ROOM_LOST_ITEM;\n    lastEvent = reasonPrefix + \" ALERT: Camera detected item left by \" + forgottenItemOwner + \"!\";\n    publishOnline(\"Forgotten Item Alert\");\n  } else {\n    roomState = ROOM_FREE;\n    lastEvent = reasonPrefix + \" Desk verified empty. Status: FREE.\";\n    publishOnline(\"Room Free\");\n    evaluateScheduleNow();\n  }\n}\n\nvoid evaluateScheduleNow() {\n  // 1. Check if the active booking has reached its end slot\n  int actIdx = findActiveBookingIdx();\n  if (actIdx >= 0) {\n    uint32_t endSec = bookings[actIdx].endSlot * SLOT_DURATION_SEC;\n    if (roomSec >= endSec) {\n      String finishedUser = bookings[actIdx].user;\n      String finishedRange = formatSlotRange(bookings[actIdx].startSlot, bookings[actIdx].endSlot);\n\n      if (roomState == ROOM_RESERVED) {\n        // Slot ended and user never arrived\n        removeBookingAt(actIdx);\n        noShowTimer = 0;\n        roomState = ROOM_FREE;\n        lastEvent = \"Slot ended (no-show): \" + finishedUser + \" (\" + finishedRange + \").\";\n        publishOnline(\"Booking Expired\");\n      } else if (roomState == ROOM_AWAY) {\n        // User stepped out earlier and did not return before slot end -> scan for lost items\n        finalizeSessionAfterEmpty(\"Slot \" + finishedRange + \" ended.\");\n        return;\n      } else if (roomState == ROOM_OCCUPIED) {\n        // People are still inside after slot end (keep camera off for privacy)\n        removeBookingAt(actIdx);\n        lastEvent = \"Booking \" + finishedRange + \" (\" + finishedUser + \") ended; room still occupied.\";\n        publishOnline(\"Booking Ended\");\n      } else {\n        removeBookingAt(actIdx);\n      }\n    }\n  }\n\n  // 2. Remove any expired inactive bookings\n  while (bookingCount > 0 && !bookings[0].active &&\n         bookings[0].endSlot * SLOT_DURATION_SEC <= roomSec) {\n    removeBookingAt(0);\n  }\n\n  // 3. Check if it is time to activate the next scheduled booking\n  if (findActiveBookingIdx() < 0 && bookingCount > 0 && !itemAlertActive) {\n    uint32_t startSec = bookings[0].startSlot * SLOT_DURATION_SEC;\n    uint32_t endSec   = bookings[0].endSlot * SLOT_DURATION_SEC;\n\n    if (roomSec >= startSec && roomSec < endSec) {\n      bookings[0].active = true;\n      uint32_t remainingSec = endSec - roomSec;\n      String rng = formatSlotRange(bookings[0].startSlot, bookings[0].endSlot);\n\n      if (peopleCount == 0) {\n        roomState = ROOM_RESERVED;\n        noShowTimer = (remainingSec < NO_SHOW_TIMEOUT_SEC) ? (uint16_t)remainingSec : NO_SHOW_TIMEOUT_SEC;\n        awayTimer = 0;\n        lastEvent = \"Slot \" + rng + \" started for \" + bookings[0].user +\n                    \". Auto-cancel in \" + String(noShowTimer) + \"s.\";\n        publishOnline(\"Booking Started\");\n      } else {\n        bookings[0].checkedIn = true;\n        currentOwner = bookings[0].user;\n        noShowTimer = 0;\n        awayTimer = 0;\n        roomState = ROOM_OCCUPIED;\n        lastEvent = \"Slot \" + rng + \" active for \" + bookings[0].user + \" (room occupied).\";\n        publishOnline(\"Booking Active\");\n      }\n    }\n  }\n}\n\nvoid setPeopleCount(uint8_t newCount, const String& source) {\n  if (newCount == peopleCount) return;\n  peopleCount = newCount;\n\n  int actIdx = findActiveBookingIdx();\n\n  if (peopleCount > 0) {\n    if (roomState == ROOM_RESERVED && actIdx >= 0) {\n      bookings[actIdx].checkedIn = true;\n      currentOwner = bookings[actIdx].user;\n      noShowTimer = 0;\n      awayTimer = 0;\n      roomState = ROOM_OCCUPIED;\n      lastEvent = currentOwner + \" arrived (\" + source + \") for \" +\n                  formatSlotRange(bookings[actIdx].startSlot, bookings[actIdx].endSlot) + \".\";\n    } else if (roomState == ROOM_AWAY) {\n      awayTimer = 0;\n      roomState = ROOM_OCCUPIED;\n      lastEvent = currentOwner + \" returned (\" + source + \")! Booking kept active.\";\n    } else {\n      if (currentOwner == \"None\") currentOwner = \"Walk-in Student\";\n      roomState = ROOM_OCCUPIED;\n      lastEvent = \"People inside: \" + String(peopleCount) + \" (\" + source + \")\";\n    }\n    publishOnline(\"Occupancy Update\");\n  } else {\n    // Everyone left the room\n    if (roomState == ROOM_OCCUPIED) {\n      if (actIdx >= 0) {\n        uint32_t endSec = bookings[actIdx].endSlot * SLOT_DURATION_SEC;\n        if (roomSec < endSec) {\n          uint32_t remainingSec = endSec - roomSec;\n          roomState = ROOM_AWAY;\n          awayTimer = (remainingSec < AWAY_GRACE_TIMEOUT_SEC) ? (uint16_t)remainingSec : AWAY_GRACE_TIMEOUT_SEC;\n          lastEvent = currentOwner + \" stepped out. Holding slot for \" + String(awayTimer) + \"s...\";\n          publishOnline(\"Room Temporarily Empty\");\n        } else {\n          finalizeSessionAfterEmpty(\"Booking ended.\");\n        }\n      } else {\n        finalizeSessionAfterEmpty(\"Room vacated.\");\n      }\n    }\n  }\n}\n\nvoid cmdBoxDrop() {\n  if (itemAlertActive) {\n    itemAlertActive = false;\n    String owner = (forgottenItemOwner != \"None\") ? forgottenItemOwner : \"Previous Student\";\n    forgottenItemOwner = \"None\";\n\n    lastEvent = \"NOTIFY \" + owner + \": Your forgotten item was placed in the Lost & Found box!\";\n    if (peopleCount == 0) {\n      roomState = ROOM_FREE;\n      publishOnline(\"Lost & Found Notification\");\n      evaluateScheduleNow();\n    } else {\n      publishOnline(\"Lost & Found Notification\");\n    }\n  } else {\n    lastEvent = \"Lost & Found box opened (no pending forgotten item).\";\n    Serial.println(\"[INFO] \" + lastEvent);\n  }\n}\n\nvoid startSimWalk(bool entering) {\n  simWalk = entering ? SIM_WALK_IN : SIM_WALK_OUT;\n  simStartMs = millis();\n  Serial.println(entering ? \"[SIM] Virtual HC-SR04 walk IN...\" : \"[SIM] Virtual HC-SR04 walk OUT...\");\n}\n\n// ================= LIVE WEB COMMAND STREAM =================\nvoid executeWebCommand(String msg) {\n  msg.trim();\n  Serial.println(\"[WEB CMD] \" + msg);\n\n  if (msg.startsWith(\"BOOK:\")) {\n    // Format: BOOK:<Name>:<startSlot>:<endSlot> or legacy BOOK:<Name>\n    String body = msg.substring(5);\n    int c1 = body.indexOf(':');\n    int c2 = (c1 >= 0) ? body.indexOf(':', c1 + 1) : -1;\n\n    if (c1 >= 0 && c2 > c1) {\n      String name = body.substring(0, c1);\n      uint32_t sSlot = (uint32_t)body.substring(c1 + 1, c2).toInt();\n      uint32_t eSlot = (uint32_t)body.substring(c2 + 1).toInt();\n      cmdAddTimedBooking(name, sSlot, eSlot);\n    } else {\n      // Fallback format: next 2 free slots (30 s / 30 min)\n      uint32_t curSlot = roomSec / SLOT_DURATION_SEC;\n      uint32_t sSlot = findNextFreeSlot(curSlot, 2);\n      cmdAddTimedBooking(body, sSlot, sSlot + 2);\n    }\n  } else if (msg == \"WALK_IN\") {\n    startSimWalk(true);\n  } else if (msg == \"WALK_OUT\") {\n    startSimWalk(false);\n  } else if (msg.startsWith(\"SET_TIME:\")) {\n    uint32_t sec = (uint32_t)msg.substring(9).toInt() % 86400UL;\n    if (!timeSynced || bookingCount == 0) {\n      roomSec = sec;\n      timeSynced = true;\n      Serial.println(\"[TIME] Synced to real time: \" + formatSimTime(roomSec));\n    }\n    publishOnline(\"Time Synced\");\n  } else if (msg.startsWith(\"SYNC:\")) {\n    uint32_t sec = (uint32_t)msg.substring(5).toInt() % 86400UL;\n    uint32_t diff = (roomSec > sec) ? (roomSec - sec) : (sec - roomSec);\n    if (!timeSynced || (bookingCount == 0 && diff > 3)) {\n      roomSec = sec;\n      timeSynced = true;\n    }\n    publishOnline(\"Status Sync\");\n  } else if (msg == \"SYNC\") {\n    publishOnline(\"Status Sync\");\n  } else if (msg == \"CAL\") {\n    if (peopleCount == 0) {\n      if (calibrateEmptyDesk()) publishOnline(\"Desk Calibrated\");\n    } else {\n      Serial.println(\"[CAM] Cannot calibrate while room is occupied.\");\n    }\n  }\n}\n\nbool connectCommandStream() {\n#if ENABLE_WIFI_SYNC\n  cmdClient.stop();\n  streamLineBuf = \"\";\n  Serial.print(\"[WEB] Connecting live command stream...\");\n  if (!cmdClient.connect(\"ntfy.sh\", 80)) {\n    Serial.println(\" failed!\");\n    return false;\n  }\n  cmdClient.print(\n    String(\"GET /\") + CMD_TOPIC + \"/json HTTP/1.1\\r\\n\" +\n    \"Host: ntfy.sh\\r\\n\" +\n    \"User-Agent: ESP32-SmartRoom\\r\\n\" +\n    \"Connection: keep-alive\\r\\n\\r\\n\"\n  );\n  Serial.println(\" TCP connected.\");\n  lastStreamActivity = millis();\n  return true;\n#else\n  return false;\n#endif\n}\n\nvoid processCommandStream() {\n#if ENABLE_WIFI_SYNC\n  if (WiFi.status() != WL_CONNECTED) {\n    if (millis() - lastWifiRetry >= 10000) {\n      lastWifiRetry = millis();\n      WiFi.reconnect();\n    }\n    return;\n  }\n\n  if (!cmdClient.connected()) {\n    if (millis() - lastStreamRetry >= 8000) {\n      lastStreamRetry = millis();\n      connectCommandStream();\n    }\n    return;\n  }\n\n  if (millis() - lastStreamActivity > 100000) {\n    cmdClient.stop();\n    return;\n  }\n\n  while (cmdClient.available()) {\n    char c = (char)cmdClient.read();\n    lastStreamActivity = millis();\n\n    if (c == '\\n') {\n      streamLineBuf.trim();\n      if (streamLineBuf.length() > 0) {\n        if (streamLineBuf.startsWith(\"HTTP/\")) {\n          Serial.println(\"[WEB] \" + streamLineBuf);\n          if (streamLineBuf.indexOf(\"200\") < 0) {\n            cmdClient.stop();\n            lastStreamRetry = millis() + 15000;\n            streamLineBuf = \"\";\n            return;\n          }\n        } else if (streamLineBuf.indexOf(\"\\\"event\\\":\\\"open\\\"\") >= 0) {\n          Serial.println(\"[WEB] Command stream READY!\");\n        } else if (streamLineBuf.indexOf(\"\\\"event\\\":\\\"message\\\"\") >= 0) {\n          String id = extractJsonStr(streamLineBuf, \"\\\"id\\\":\\\"\");\n          if (!wasCmdSeen(id)) {\n            markCmdSeen(id);\n            String msg = extractJsonStr(streamLineBuf, \"\\\"message\\\":\\\"\");\n            executeWebCommand(msg);\n          }\n        }\n      }\n      streamLineBuf = \"\";\n    } else if (c != '\\r' && streamLineBuf.length() < 512) {\n      streamLineBuf += c;\n    }\n  }\n#endif\n}\n\n// ================= PEOPLE COUNTING (2x HC-SR04 + VIRTUAL WALK) =================\nfloat readUltrasonicCm(int trigPin, int echoPin) {\n  digitalWrite(trigPin, LOW);\n  delayMicroseconds(2);\n  digitalWrite(trigPin, HIGH);\n  delayMicroseconds(10);\n  digitalWrite(trigPin, LOW);\n\n  long duration = pulseIn(echoPin, HIGH, 20000);\n  if (duration == 0) return 400.0f;\n  return (duration * 0.0343f) / 2.0f;\n}\n\nvoid processDoorSensors() {\n  float distOuter, distInner;\n\n  if (simWalk != SIM_NONE) {\n    unsigned long dt = millis() - simStartMs;\n    if (dt < 450) {\n      distOuter = (simWalk == SIM_WALK_IN) ? 35.0f : 200.0f;\n      distInner = (simWalk == SIM_WALK_IN) ? 200.0f : 35.0f;\n    } else if (dt < 950) {\n      distOuter = (simWalk == SIM_WALK_IN) ? 200.0f : 35.0f;\n      distInner = (simWalk == SIM_WALK_IN) ? 35.0f : 200.0f;\n    } else {\n      distOuter = 200.0f;\n      distInner = 200.0f;\n      if (doorState == DOOR_IDLE || dt > 2500) {\n        simWalk = SIM_NONE;\n      }\n    }\n  } else {\n    distOuter = readUltrasonicCm(PIN_OUTER_TRIG, PIN_OUTER_ECHO);\n    delay(25);\n    distInner = readUltrasonicCm(PIN_INNER_TRIG, PIN_INNER_ECHO);\n  }\n\n  bool outerHit = (distOuter < DOOR_THRESHOLD_CM);\n  bool innerHit = (distInner < DOOR_THRESHOLD_CM);\n\n  bool outerRising = (outerHit && !prevOuterHit);\n  bool innerRising = (innerHit && !prevInnerHit);\n\n  switch (doorState) {\n    case DOOR_IDLE:\n      if (outerRising) {\n        doorState = DOOR_OUTER_FIRST;\n        doorStateTime = millis();\n        Serial.printf(\"[DOOR] Outer (%.0f cm) -> waiting for Inner...\\n\", distOuter);\n      } else if (innerRising) {\n        doorState = DOOR_INNER_FIRST;\n        doorStateTime = millis();\n        Serial.printf(\"[DOOR] Inner (%.0f cm) -> waiting for Outer...\\n\", distInner);\n      }\n      break;\n\n    case DOOR_OUTER_FIRST:\n      if (innerRising) {\n        Serial.println(\"[DOOR] Outer -> Inner: PERSON ENTERED (+1)\");\n        setPeopleCount(peopleCount + 1, \"HC-SR04 IN\");\n        doorState = DOOR_WAIT_CLEAR;\n      } else if (millis() - doorStateTime > CROSSING_TIMEOUT_MS) {\n        doorState = DOOR_IDLE;\n      }\n      break;\n\n    case DOOR_INNER_FIRST:\n      if (outerRising) {\n        Serial.println(\"[DOOR] Inner -> Outer: PERSON EXITED (-1)\");\n        if (peopleCount > 0) setPeopleCount(peopleCount - 1, \"HC-SR04 OUT\");\n        doorState = DOOR_WAIT_CLEAR;\n      } else if (millis() - doorStateTime > CROSSING_TIMEOUT_MS) {\n        doorState = DOOR_IDLE;\n      }\n      break;\n\n    case DOOR_WAIT_CLEAR:\n      if (!outerHit && !innerHit) doorState = DOOR_IDLE;\n      break;\n  }\n\n  prevOuterHit = outerHit;\n  prevInnerHit = innerHit;\n}\n\n// ================= SERIAL COMMANDS =================\nvoid handleSerial() {\n  if (!Serial.available()) return;\n  String cmd = Serial.readStringUntil('\\n');\n  cmd.trim();\n\n  if (cmd == \"book\") {\n    uint32_t s = findNextFreeSlot(roomSec / SLOT_DURATION_SEC, 2);\n    cmdAddTimedBooking(\"\", s, s + 2);\n  } else if (cmd == \"in\")    startSimWalk(true);\n  else if (cmd == \"out\")     startSimWalk(false);\n  else if (cmd == \"cal\")     { if (calibrateEmptyDesk()) publishOnline(\"Desk Calibrated\"); }\n  else if (cmd == \"box\")     cmdBoxDrop();\n  else if (cmd == \"status\")  publishOnline(\"Manual Status\");\n}\n\n// ================= SETUP & LOOP =================\nvoid setup() {\n  Serial.begin(115200);\n  delay(500);\n\n  pinMode(PIN_LED_RED, OUTPUT);\n  pinMode(PIN_LED_GREEN, OUTPUT);\n  pinMode(PIN_BOARD_LED, OUTPUT);\n\n  pinMode(PIN_OUTER_TRIG, OUTPUT);\n  pinMode(PIN_OUTER_ECHO, INPUT);\n  pinMode(PIN_INNER_TRIG, OUTPUT);\n  pinMode(PIN_INNER_ECHO, INPUT);\n\n  pinMode(PIN_BTN_CAL, INPUT_PULLUP);\n  pinMode(PIN_BTN_BOX, INPUT_PULLUP);\n\n  updateLeds();\n\n  Serial.println(\"\\n=== Smart Working Room (15s Timed Slots + Away Grace + Camera) ===\");\n  cameraReady = initCamera();\n\n#if ENABLE_WIFI_SYNC\n  WiFi.begin(WIFI_SSID, WIFI_PASS);\n  unsigned long t0 = millis();\n  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) {\n    delay(250);\n  }\n  if (WiFi.status() == WL_CONNECTED) {\n    Serial.println(\"Wi-Fi Connected! IP: \" + WiFi.localIP().toString());\n    connectCommandStream();\n  }\n#endif\n\n  if (cameraReady) calibrateEmptyDesk();\n  publishOnline(\"System Boot\");\n}\n\nvoid loop() {\n  handleSerial();\n  processCommandStream();\n\n  static bool prevCal = HIGH, prevBox = HIGH;\n  bool curCal = digitalRead(PIN_BTN_CAL);\n  bool curBox = digitalRead(PIN_BTN_BOX);\n\n  if (prevCal == HIGH && curCal == LOW) {\n    if (calibrateEmptyDesk()) publishOnline(\"Desk Calibrated\");\n  }\n  if (prevBox == HIGH && curBox == LOW) cmdBoxDrop();\n  prevCal = curCal;\n  prevBox = curBox;\n\n  if (millis() - lastUsTick >= 120) {\n    lastUsTick = millis();\n    processDoorSensors();\n  }\n\n  if (millis() - lastBlinkTick >= 500) {\n    lastBlinkTick = millis();\n    blinkPhase = !blinkPhase;\n    updateLeds();\n  }\n\n  // 1-second room clock tick + schedule timers\n  if (millis() - last1sTick >= 1000) {\n    last1sTick = millis();\n    roomSec = (roomSec + 1) % 86400UL;\n\n    // 1. Check start and end of scheduled time slots\n    evaluateScheduleNow();\n\n    // 2. No-show countdown timer\n    if (roomState == ROOM_RESERVED && noShowTimer > 0) {\n      noShowTimer--;\n      if (noShowTimer == 0 && peopleCount == 0) {\n        int actIdx = findActiveBookingIdx();\n        String cancelledInfo = \"Booking\";\n        if (actIdx >= 0) {\n          cancelledInfo = bookings[actIdx].user + \" (\" +\n                          formatSlotRange(bookings[actIdx].startSlot, bookings[actIdx].endSlot) + \")\";\n          removeBookingAt(actIdx);\n        }\n        roomState = ROOM_FREE;\n        lastEvent = \"NO-SHOW: \" + cancelledInfo + \" removed from schedule. Room is FREE!\";\n        publishOnline(\"Booking Auto-Cancelled\");\n        evaluateScheduleNow();\n      }\n    }\n    // 3. Away grace hold timer after exit (20 s demo / 15 min production)\n    else if (roomState == ROOM_AWAY && awayTimer > 0) {\n      awayTimer--;\n      if (awayTimer == 0 && peopleCount == 0) {\n        finalizeSessionAfterEmpty(\"Booking released (empty timeout).\");\n      }\n    }\n  }\n\n  delay(20);\n}"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "hc_sr04_1795817799285_9812crgit",
+      "metadataId": "hc-sr04",
+      "x": 155.49573990779905,
+      "y": -140.38646048941544,
+      "properties": {
+        "distance": 341
+      }
+    },
+    {
+      "id": "pushbutton_1795818946786_6ogle8gyw",
+      "metadataId": "pushbutton",
+      "x": 390.4229595126786,
+      "y": 196.0501806500985,
+      "properties": {
+        "color": "red",
+        "pressed": false,
+        "label": "CAL",
+        "xray": false
+      }
+    },
+    {
+      "id": "led_1795819038425_3fcaqi9p4",
+      "metadataId": "led",
+      "x": 85.71730919830105,
+      "y": 151.64586922646455,
+      "properties": {
+        "value": false,
+        "brightness": 1,
+        "color": "green",
+        "lightColor": null,
+        "label": "",
+        "flip": false
+      }
+    },
+    {
+      "id": "pushbutton_1795819080310_bkqj7h0u9",
+      "metadataId": "pushbutton",
+      "x": 398.22386533618885,
+      "y": 88.58698838263734,
+      "properties": {
+        "color": "green",
+        "pressed": false,
+        "label": "Lost&Found",
+        "xray": false
+      }
+    },
+    {
+      "id": "hc_sr04_1795820918767_r08q3bld3",
+      "metadataId": "hc-sr04",
+      "x": 172.98256165315132,
+      "y": 348.7892370980069,
+      "properties": {
+        "rotation": 180,
+        "distance": 397
+      }
+    },
+    {
+      "id": "led_1795819052572_inbs5a6s7",
+      "metadataId": "led",
+      "x": 80.81775001443033,
+      "y": 88.50238050334607,
+      "properties": {
+        "value": false,
+        "brightness": 1,
+        "color": "red",
+        "lightColor": null,
+        "label": "",
+        "flip": false
+      }
+    },
+    {
+      "id": "resistor_220_1795821995729_2b2mhy2z6",
+      "metadataId": "resistor-220",
+      "x": 101.47986767788035,
+      "y": 74.93738705231596,
+      "properties": {
+        "value": "220",
+        "power": "0.25",
+        "rotation": 180
+      }
+    },
+    {
+      "id": "resistor_220_1795822004738_zlaep9elq",
+      "metadataId": "resistor-220",
+      "x": 80.48826122950075,
+      "y": 247.59006937629,
+      "properties": {
+        "value": "220",
+        "power": "0.25",
+        "rotation": 180
+      }
+    }
+  ],
+  "wires": [
+    {
+      "waypoints": [
+        {
+          "x": 247.16919721978698,
+          "y": 91.33011755600417
+        },
+        {
+          "x": 247.16919721978698,
+          "y": 115.77123809384413
+        },
+        {
+          "x": 338.77806983640005,
+          "y": 115.77123809384413
+        },
+        {
+          "x": 338.77806983640005,
+          "y": 165
+        }
+      ],
+      "id": "wire-1795819162960",
+      "start": {
+        "componentId": "hc_sr04_1795817799285_9812crgit",
+        "pinName": "VCC",
+        "x": 232.79573990779903,
+        "y": -39.88646048941544
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "5V",
+        "x": 303,
+        "y": 165
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 278.39949470272325,
+          "y": -33.08509397798329
+        },
+        {
+          "x": 278.39949470272325,
+          "y": 109.10877463081773
+        },
+        {
+          "x": 344.8707396644859,
+          "y": 109.10877463081773
+        },
+        {
+          "x": 344.8707396644859,
+          "y": 178.64823702615584
+        },
+        {
+          "x": 303,
+          "y": 178.64823702615584
+        }
+      ],
+      "id": "wire-1795819207265",
+      "start": {
+        "componentId": "hc_sr04_1795817799285_9812crgit",
+        "pinName": "GND",
+        "x": 262.79573990779903,
+        "y": -39.88646048941544
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "GND",
+        "x": 303,
+        "y": 177
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 259.24682453712177,
+          "y": -33.08509397798329
+        },
+        {
+          "x": 259.24682453712177,
+          "y": 81.41220254695209
+        },
+        {
+          "x": 169.52440677749496,
+          "y": 81.41220254695209
+        },
+        {
+          "x": 169.52440677749496,
+          "y": 189.2111215041952
+        },
+        {
+          "x": 227,
+          "y": 189.2111215041952
+        }
+      ],
+      "id": "wire-1795820874587",
+      "start": {
+        "componentId": "hc_sr04_1795817799285_9812crgit",
+        "pinName": "TRIG",
+        "x": 242.79573990779903,
+        "y": -39.88646048941544
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D2",
+        "x": 227,
+        "y": 190
+      },
+      "color": "#FF00FF",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 266.0813543972684,
+          "y": -33.08509397798329
+        },
+        {
+          "x": 266.0813543972684,
+          "y": 66.77277663548199
+        },
+        {
+          "x": 159.68407714853194,
+          "y": 66.77277663548199
+        },
+        {
+          "x": 159.68407714853194,
+          "y": 201.57607559058707
+        },
+        {
+          "x": 227,
+          "y": 201.57607559058707
+        }
+      ],
+      "id": "wire-1795820898851",
+      "start": {
+        "componentId": "hc_sr04_1795817799285_9812crgit",
+        "pinName": "ECHO",
+        "x": 252.79573990779903,
+        "y": -39.88646048941544
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D3",
+        "x": 227,
+        "y": 203
+      },
+      "color": "#00FFFF",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 277.80695607237857,
+          "y": 390.4303164873517
+        },
+        {
+          "x": 277.80695607237857,
+          "y": 307.9311944972206
+        },
+        {
+          "x": 338.77806983640005,
+          "y": 307.9311944972206
+        },
+        {
+          "x": 338.77806983640005,
+          "y": 168.26425565985198
+        },
+        {
+          "x": 303,
+          "y": 168.26425565985198
+        }
+      ],
+      "id": "wire-1795821024015",
+      "start": {
+        "componentId": "hc_sr04_1795820918767_r08q3bld3",
+        "pinName": "VCC",
+        "x": 276.6825616531513,
+        "y": 386.2892370980069
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "5V",
+        "x": 303,
+        "y": 165
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 253.07530037228383,
+          "y": 390.4303164873517
+        },
+        {
+          "x": 253.07530037228383,
+          "y": 302.65170494348575
+        },
+        {
+          "x": 333.11192600862495,
+          "y": 302.65170494348575
+        },
+        {
+          "x": 333.11192600862495,
+          "y": 181.7308110379583
+        },
+        {
+          "x": 303,
+          "y": 181.7308110379583
+        }
+      ],
+      "id": "wire-1795821062828",
+      "start": {
+        "componentId": "hc_sr04_1795820918767_r08q3bld3",
+        "pinName": "GND",
+        "x": 246.6825616531513,
+        "y": 386.2892370980069
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "GND",
+        "x": 303,
+        "y": 177
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 270.9222400969843,
+          "y": 390.4303164873517
+        },
+        {
+          "x": 270.9222400969843,
+          "y": 296.6294751174477
+        },
+        {
+          "x": 192.59292797718845,
+          "y": 296.6294751174477
+        },
+        {
+          "x": 192.59292797718845,
+          "y": 215.81914406173075
+        },
+        {
+          "x": 227,
+          "y": 215.81914406173075
+        }
+      ],
+      "id": "wire-1795821114237",
+      "start": {
+        "componentId": "hc_sr04_1795820918767_r08q3bld3",
+        "pinName": "TRIG",
+        "x": 266.6825616531513,
+        "y": 386.2892370980069
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D4",
+        "x": 227,
+        "y": 215
+      },
+      "color": "#FFFF00",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 260.61157160340724,
+          "y": 390.4303164873517
+        },
+        {
+          "x": 260.61157160340724,
+          "y": 286.29115378950604
+        },
+        {
+          "x": 201.74664144081945,
+          "y": 286.29115378950604
+        },
+        {
+          "x": 201.74664144081945,
+          "y": 228.4529375251029
+        },
+        {
+          "x": 227,
+          "y": 228.4529375251029
+        }
+      ],
+      "id": "wire-1795821126239",
+      "start": {
+        "componentId": "hc_sr04_1795820918767_r08q3bld3",
+        "pinName": "ECHO",
+        "x": 256.6825616531513,
+        "y": 386.2892370980069
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D5",
+        "x": 227,
+        "y": 228
+      },
+      "color": "#8B00FF",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 87.79336373323828,
+          "y": 136.50238050334607
+        },
+        {
+          "x": 87.79336373323828,
+          "y": 52.11414175502739
+        },
+        {
+          "x": 286.7004478651372,
+          "y": 52.11414175502739
+        },
+        {
+          "x": 286.7004478651372,
+          "y": 101.755324541818
+        },
+        {
+          "x": 351.74751496506974,
+          "y": 101.755324541818
+        },
+        {
+          "x": 351.74751496506974,
+          "y": 103.80944245023692
+        },
+        {
+          "x": 353.8016328734887,
+          "y": 103.80944245023692
+        },
+        {
+          "x": 353.8016328734887,
+          "y": 173.30709835174378
+        },
+        {
+          "x": 303,
+          "y": 173.30709835174378
+        }
+      ],
+      "id": "wire-1795821633700",
+      "start": {
+        "componentId": "led_1795819052572_inbs5a6s7",
+        "pinName": "C",
+        "x": 101.81775001443033,
+        "y": 136.50238050334607
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "GND",
+        "x": 303,
+        "y": 177
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 85.41788263038492,
+          "y": 196.9967676285844
+        },
+        {
+          "x": 85.41788263038492,
+          "y": 45.66753200552192
+        },
+        {
+          "x": 294.2814165472486,
+          "y": 45.66753200552192
+        },
+        {
+          "x": 294.2814165472486,
+          "y": 48.7756203078562
+        },
+        {
+          "x": 302.98406379378457,
+          "y": 48.7756203078562
+        },
+        {
+          "x": 302.98406379378457,
+          "y": 91.66723888006928
+        },
+        {
+          "x": 362.6593591986028,
+          "y": 91.66723888006928
+        },
+        {
+          "x": 362.6593591986028,
+          "y": 99.74826846613841
+        },
+        {
+          "x": 360.619799876031,
+          "y": 99.74826846613841
+        },
+        {
+          "x": 360.619799876031,
+          "y": 177.00188408371125
+        },
+        {
+          "x": 303,
+          "y": 177.00188408371125
+        }
+      ],
+      "id": "wire-1795821740988",
+      "start": {
+        "componentId": "led_1795819038425_3fcaqi9p4",
+        "pinName": "C",
+        "x": 106.71730919830105,
+        "y": 199.64586922646455
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "GND",
+        "x": 303,
+        "y": 177
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 303,
+          "y": 215.0501806500985
+        }
+      ],
+      "id": "wire-1795821873545",
+      "start": {
+        "componentId": "pushbutton_1795818946786_6ogle8gyw",
+        "pinName": "1.l",
+        "x": 396.4229595126786,
+        "y": 215.0501806500985
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D9",
+        "x": 303,
+        "y": 215
+      },
+      "color": "#FFFF00",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 488.7964537722462,
+          "y": 234.0501806500985
+        },
+        {
+          "x": 488.7964537722462,
+          "y": 173.24285218805537
+        },
+        {
+          "x": 303,
+          "y": 173.24285218805537
+        }
+      ],
+      "id": "wire-1795821890927",
+      "start": {
+        "componentId": "pushbutton_1795818946786_6ogle8gyw",
+        "pinName": "2.r",
+        "x": 463.4229595126786,
+        "y": 234.0501806500985
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "GND",
+        "x": 303,
+        "y": 177
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 379.98567493351095,
+          "y": 124.06550745464963
+        },
+        {
+          "x": 379.98567493351095,
+          "y": 203.66269608746242
+        },
+        {
+          "x": 303,
+          "y": 203.66269608746242
+        }
+      ],
+      "id": "wire-1795821947707",
+      "start": {
+        "componentId": "pushbutton_1795819080310_bkqj7h0u9",
+        "pinName": "1.l",
+        "x": 404.22386533618885,
+        "y": 107.58698838263734
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D10",
+        "x": 303,
+        "y": 203
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 472.2653817367798,
+          "y": 126.58698838263734
+        },
+        {
+          "x": 472.2653817367798,
+          "y": 178.5329545026437
+        },
+        {
+          "x": 303,
+          "y": 178.5329545026437
+        }
+      ],
+      "id": "wire-1795821957399",
+      "start": {
+        "componentId": "pushbutton_1795819080310_bkqj7h0u9",
+        "pinName": "2.r",
+        "x": 471.22386533618885,
+        "y": 126.58698838263734
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "GND",
+        "x": 303,
+        "y": 177
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 178.48826122950075,
+          "y": 177
+        }
+      ],
+      "id": "wire-1795822023331",
+      "start": {
+        "componentId": "resistor_220_1795822004738_zlaep9elq",
+        "pinName": "1",
+        "x": 178.48826122950075,
+        "y": 284.94006937629
+      },
+      "end": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D1",
+        "x": 227,
+        "y": 177
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 120.37196601556847,
+          "y": 284.94006937629
+        },
+        {
+          "x": 120.37196601556847,
+          "y": 199.64586922646455
+        }
+      ],
+      "id": "wire-1795822052197",
+      "start": {
+        "componentId": "resistor_220_1795822004738_zlaep9elq",
+        "pinName": "2",
+        "x": 119.68826122950077,
+        "y": 284.94006937629
+      },
+      "end": {
+        "componentId": "led_1795819038425_3fcaqi9p4",
+        "pinName": "A",
+        "x": 116.71730919830105,
+        "y": 199.64586922646455
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 204.74680333349568,
+          "y": 165
+        },
+        {
+          "x": 204.74680333349568,
+          "y": 112.28738705231595
+        }
+      ],
+      "id": "wire-1795822077092",
+      "start": {
+        "componentId": "xiao-esp32s3-sense",
+        "pinName": "D0",
+        "x": 227,
+        "y": 165
+      },
+      "end": {
+        "componentId": "resistor_220_1795821995729_2b2mhy2z6",
+        "pinName": "1",
+        "x": 199.47986767788035,
+        "y": 112.28738705231595
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 140.7321714176292,
+          "y": 112.28738705231595
+        },
+        {
+          "x": 140.7321714176292,
+          "y": 137.21245558988386
+        },
+        {
+          "x": 111.81775001443033,
+          "y": 137.21245558988386
+        }
+      ],
+      "id": "wire-1795822082333",
+      "start": {
+        "componentId": "resistor_220_1795821995729_2b2mhy2z6",
+        "pinName": "2",
+        "x": 140.67986767788034,
+        "y": 112.28738705231595
+      },
+      "end": {
+        "componentId": "led_1795819052572_inbs5a6s7",
+        "pinName": "A",
+        "x": 111.81775001443033,
+        "y": 136.50238050334607
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    }
+  ],
+  "activeBoardId": "xiao-esp32s3-sense"
+}
